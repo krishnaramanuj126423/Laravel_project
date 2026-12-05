@@ -1,0 +1,8 @@
+{
+  "name": "Website Content Management System",
+  "description": "Agency-to-Client Website Content Management System where developers build client websites with field-level lock controls and clients update their company details, copy, services, and contact info with live preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
