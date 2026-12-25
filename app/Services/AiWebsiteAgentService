@@ -1,0 +1,1284 @@
+<?php
+
+namespace App\Services;
+
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+
+class AiWebsiteAgentService
+{
+    public const PROMPT_BLUEPRINTS = [
+        [
+            'label' => 'Luxury Real Estate',
+            'brand' => 'SkyLine Estates',
+            'industry' => 'Architecture & Real Estate',
+            'style' => 'editorial',
+            'prompt' => 'Build a luxury real estate website for SkyLine Estates featuring private penthouses, architectural villas, investment advisory, off-market brokerage, stats, client reviews, FAQ, and a private viewing contact form.',
+        ],
+        [
+            'label' => 'B2B SaaS Platform',
+            'brand' => 'CloudPulse AI',
+            'industry' => 'SaaS & Technology',
+            'style' => 'executive',
+            'prompt' => 'Design a modern B2B SaaS website for CloudPulse AI with real-time analytics, workflow automation, API gateway, team permissions, KPI metrics, pricing plans, testimonials, FAQ, and demo request form.',
+        ],
+        [
+            'label' => 'Restaurant & Cafe',
+            'brand' => 'Noir & Ember',
+            'industry' => 'Restaurant & Cafe',
+            'style' => 'editorial',
+            'prompt' => 'Create a warm fine dining website for Noir & Ember featuring wood-fired plates, sourdough starters, craft espresso, botanical cocktails, private dining room, guest reviews, FAQ, and table reservation form.',
+        ],
+        [
+            'label' => 'Healthcare Clinic',
+            'brand' => 'Aurelia Clinic',
+            'industry' => 'Healthcare & Wellness',
+            'style' => 'minimal',
+            'prompt' => 'Build a clean light mode healthcare website for Aurelia Clinic with preventive diagnostics, cardiology, dermatology, family care, specialist team, patient stories, FAQ, and appointment booking form.',
+        ],
+        [
+            'label' => 'Gym & Fitness Studio',
+            'brand' => 'Iron Peak Fitness',
+            'industry' => 'Fitness & Studio',
+            'style' => 'bold',
+            'prompt' => 'Make a bold dark gym website for Iron Peak Fitness with strength training, HIIT conditioning, personal coaching, recovery sauna, nutrition plans, membership pricing, member reviews, and free trial form.',
+        ],
+        [
+            'label' => 'Digital Agency',
+            'brand' => 'Vanguard Studio',
+            'industry' => 'Agency & Portfolio',
+            'style' => 'executive',
+            'prompt' => 'Build an agency portfolio website for Vanguard Studio offering brand identity, web design, full-stack development, SEO growth, featured case studies, pricing tiers, founder testimonials, and project inquiry form.',
+        ],
+    ];
+
+    public const AI_ENGINES = [
+        'dual_merge' => 'Claude + ChatGPT Merged (Recommended)',
+        'claude' => 'Claude Architect (Anthropic)',
+        'chatgpt' => 'ChatGPT Builder (OpenAI)',
+    ];
+
+    public const SECTION_CATALOG = [
+        'hero' => 'Hero Banner & Mockup',
+        'stats' => 'Animated KPI Metrics',
+        'features' => 'Prompt-Tailored Services',
+        'showcase' => 'Filterable Work Showcase',
+        'pricing' => 'Pricing & Plans',
+        'team' => 'Team & Specialists',
+        'testimonials' => '5-Star Testimonials',
+        'faq' => 'Accordion FAQ',
+        'cta' => 'Interactive Contact Form',
+    ];
+
+    protected ?string $lastApiError = null;
+
+    public function getProviderStatus(): array
+    {
+        $claudeKey = config('services.anthropic.key') ?: env('ANTHROPIC_API_KEY');
+        $openaiKey = config('services.openai.key') ?: env('OPENAI_API_KEY');
+
+        $claudeConnected = ! empty($claudeKey);
+        $openaiConnected = ! empty($openaiKey);
+
+        $modeLabel = match (true) {
+            $claudeConnected && $openaiConnected => 'AI Assistant Connected',
+            $claudeConnected || $openaiConnected => 'AI Assistant Connected',
+            default => 'AI Website Maker Ready',
+        };
+
+        return [
+            'claude_connected' => $claudeConnected,
+            'openai_connected' => $openaiConnected,
+            'claude_model' => config('services.anthropic.model', 'claude-3-5-sonnet-20241022'),
+            'openai_model' => config('services.openai.model', 'gpt-4o-mini'),
+            'mode_label' => $modeLabel,
+        ];
+    }
+
+    public function generate(
+        string $prompt,
+        ?string $brandName = null,
+        ?string $industry = null,
+        string $layoutStyle = 'executive',
+        array $requestedSections = [],
+        ?string $refinementNote = null,
+        string $aiEngine = 'dual_merge'
+    ): array {
+        $this->lastApiError = null;
+        $combinedPrompt = trim($prompt . ($refinementNote ? "\nRefinement: {$refinementNote}" : ''));
+        $ctx = $this->analyzePrompt($combinedPrompt, $brandName, $industry, $layoutStyle, $requestedSections);
+
+        $claudeKey = trim((string) (config('services.anthropic.key') ?: env('ANTHROPIC_API_KEY')));
+        $openaiKey = trim((string) (config('services.openai.key') ?: env('OPENAI_API_KEY')));
+
+        if ($aiEngine === 'dual_merge') {
+            if ($claudeKey !== '' && $openaiKey !== '') {
+                if ($html = $this->tryDualMergeLive($claudeKey, $openaiKey, $combinedPrompt, $ctx)) {
+                    return $this->packageResult($html, $ctx, 'claude_chatgpt_live', $combinedPrompt);
+                }
+            }
+            if ($claudeKey !== '' && ($html = $this->tryClaude($claudeKey, $combinedPrompt, $ctx))) {
+                return $this->packageResult($html, $ctx, 'claude_live', $combinedPrompt);
+            }
+            if ($openaiKey !== '' && ($html = $this->tryOpenAi($openaiKey, $combinedPrompt, $ctx))) {
+                return $this->packageResult($html, $ctx, 'openai_live', $combinedPrompt);
+            }
+        } elseif ($aiEngine === 'claude' && $claudeKey !== '') {
+            if ($html = $this->tryClaude($claudeKey, $combinedPrompt, $ctx)) {
+                return $this->packageResult($html, $ctx, 'claude_live', $combinedPrompt);
+            }
+        } elseif ($aiEngine === 'chatgpt' && $openaiKey !== '') {
+            if ($html = $this->tryOpenAi($openaiKey, $combinedPrompt, $ctx)) {
+                return $this->packageResult($html, $ctx, 'openai_live', $combinedPrompt);
+            }
+        }
+
+        // Built-in Synthesis Engine fallback
+        $html = $this->buildMasterHtml($ctx, $combinedPrompt);
+
+        return $this->packageResult($html, $ctx, 'dual_ai_engine', $combinedPrompt);
+    }
+
+    protected function packageResult(string $html, array $ctx, string $mode, string $prompt): array
+    {
+        $customCount = count($ctx['custom_items']);
+        $customNote = $customCount > 0 ? " Incorporated {$customCount} custom prompt feature(s)." : '';
+
+        return [
+            'brand_name' => $ctx['brand'],
+            'industry' => $ctx['industry'],
+            'layout_style' => $ctx['style'],
+            'mode' => $mode,
+            'sections' => $ctx['sections'],
+            'agent_summary' => "AI Website Maker crafted “{$ctx['brand']}” ({$ctx['industry']} · {$ctx['palette']['label']}) with " . count($ctx['sections']) . " interactive responsive sections.{$customNote}",
+            'generated_html' => $html,
+            'prompt' => $prompt,
+            'api_error' => $this->lastApiError,
+        ];
+    }
+
+    protected function postWithSslFallback(string $url, array $headers, array $payload, int $timeout = 90)
+    {
+        try {
+            return Http::withHeaders($headers)->timeout($timeout)->post($url, $payload);
+        } catch (\Throwable $e) {
+            if (str_contains(strtolower($e->getMessage()), 'ssl') || str_contains(strtolower($e->getMessage()), 'curl error 60')) {
+                return Http::withHeaders($headers)->withoutVerifying()->timeout($timeout)->post($url, $payload);
+            }
+            throw $e;
+        }
+    }
+
+    protected function cleanHtmlResponse(?string $text): ?string
+    {
+        if (! $text) {
+            return null;
+        }
+        $cleaned = preg_replace('/^```(?:html)?\s*|\s*```$/mi', '', trim($text));
+        if (str_contains(strtolower($cleaned), '<html') || str_contains(strtolower($cleaned), '<!doctype')) {
+            return $cleaned;
+        }
+        return null;
+    }
+
+    protected function tryDualMergeLive(string $claudeKey, string $openaiKey, string $prompt, array $ctx): ?string
+    {
+        try {
+            $blueprintPrompt = "You are a Senior Web Architect. Design a concise, highly original website concept & section blueprint (unique value proposition, custom color palette hex codes, typography pairing, and 5-7 tailored sections with copy ideas) for:\nBrand: {$ctx['brand']}\nIndustry: {$ctx['industry']}\nStyle: {$ctx['style']}\nRequest: {$prompt}";
+
+            $claudeRes = $this->postWithSslFallback(
+                config('services.anthropic.endpoint', 'https://api.anthropic.com/v1/messages'),
+                [
+                    'x-api-key' => $claudeKey,
+                    'anthropic-version' => '2023-06-01',
+                    'content-type' => 'application/json',
+                ],
+                [
+                    'model' => config('services.anthropic.model', 'claude-sonnet-4-20250514'),
+                    'max_tokens' => 1400,
+                    'messages' => [
+                        ['role' => 'user', 'content' => $blueprintPrompt],
+                    ],
+                ],
+                60
+            );
+
+            if ($claudeRes->failed()) {
+                $this->lastApiError = 'Claude API (' . $claudeRes->status() . '): ' . ($claudeRes->json('error.message') ?? $claudeRes->body());
+                return null;
+            }
+
+            $blueprint = $claudeRes->json('content.0.text');
+            if (! $blueprint) {
+                $this->lastApiError = 'Claude API returned an empty blueprint.';
+                return null;
+            }
+
+            $mergedPrompt = "User Request:\n{$prompt}\n\nArchitectural Blueprint:\n{$blueprint}\n\nNow build a completely unique, agency-grade standalone HTML5 document with embedded responsive CSS, inline SVG graphics, smooth animations, interactive FAQ accordion, and working contact form UI.";
+
+            return $this->tryOpenAi($openaiKey, $mergedPrompt, $ctx);
+        } catch (\Throwable $e) {
+            $this->lastApiError = 'Dual-Agent error: ' . $e->getMessage();
+            return null;
+        }
+    }
+
+    protected function tryClaude(string $apiKey, string $prompt, array $ctx): ?string
+    {
+        try {
+            $system = 'Return ONLY a complete standalone HTML5 document with embedded responsive CSS and vanilla JS (no markdown fences). Build a genuinely unique, agency-grade, visually polished website matching the user prompt. Include inline SVG icons, smooth scroll reveal animations, interactive FAQ accordion, and working contact form confirmation UI. Brand: ' . $ctx['brand'] . '. Industry: ' . $ctx['industry'] . '.';
+            $response = $this->postWithSslFallback(
+                config('services.anthropic.endpoint', 'https://api.anthropic.com/v1/messages'),
+                [
+                    'x-api-key' => $apiKey,
+                    'anthropic-version' => '2023-06-01',
+                    'content-type' => 'application/json',
+                ],
+                [
+                    'model' => config('services.anthropic.model', 'claude-sonnet-4-20250514'),
+                    'max_tokens' => 4096,
+                    'system' => $system,
+                    'messages' => [
+                        ['role' => 'user', 'content' => $prompt],
+                    ],
+                ],
+                90
+            );
+
+            if ($response->failed()) {
+                $this->lastApiError = 'Claude API (' . $response->status() . '): ' . ($response->json('error.message') ?? $response->body());
+                return null;
+            }
+
+            return $this->cleanHtmlResponse($response->json('content.0.text'));
+        } catch (\Throwable $e) {
+            $this->lastApiError = 'Claude API error: ' . $e->getMessage();
+            return null;
+        }
+    }
+
+    protected function tryOpenAi(string $apiKey, string $prompt, array $ctx): ?string
+    {
+        try {
+            $response = $this->postWithSslFallback(
+                config('services.openai.endpoint', 'https://api.openai.com/v1/chat/completions'),
+                [
+                    'Authorization' => 'Bearer ' . $apiKey,
+                    'Content-Type' => 'application/json',
+                ],
+                [
+                    'model' => config('services.openai.model', 'gpt-4o-mini'),
+                    'messages' => [
+                        ['role' => 'system', 'content' => 'Return ONLY a complete standalone HTML5 document with embedded responsive CSS and vanilla JS (no markdown fences). Agency-grade unique UI, inline SVG icons, smooth animations, interactive FAQ & contact form. Brand: ' . $ctx['brand']],
+                        ['role' => 'user', 'content' => $prompt],
+                    ],
+                    'temperature' => 0.85,
+                    'max_tokens' => 4096,
+                ],
+                90
+            );
+
+            if ($response->failed()) {
+                $this->lastApiError = 'OpenAI API (' . $response->status() . '): ' . ($response->json('error.message') ?? $response->body());
+                return null;
+            }
+
+            return $this->cleanHtmlResponse($response->json('choices.0.message.content'));
+        } catch (\Throwable $e) {
+            $this->lastApiError = 'OpenAI API error: ' . $e->getMessage();
+            return null;
+        }
+    }
+
+    protected function analyzePrompt(
+        string $prompt,
+        ?string $brandName,
+        ?string $industry,
+        string $layoutStyle,
+        array $requestedSections
+    ): array {
+        $lower = strtolower($prompt);
+
+        // 1. Smart Brand Extraction (supports quoted, capitalized, AND lowercase prompts)
+        $brand = trim((string) $brandName);
+        if ($brand === '') {
+            if (preg_match('/["\']([A-Za-z0-9&.\-\s]{2,36})["\']/', $prompt, $m)) {
+                $brand = trim($m[1]);
+            } elseif (preg_match('/\b(?:for|called|named|brand|about|on)\s+(?:a\s+|an\s+|the\s+|my\s+)?([A-Za-z0-9&.\-]+(?:\s+[A-Za-z0-9&.\-]+){0,2}?)(?=\s+(?:with|featuring|offering|including|that|using|showcasing|website|site|landing|page|platform|store|app|clinic|studio|,|\.|$))/i', $prompt, $m)) {
+                $candidate = trim($m[1]);
+                if (! in_array(strtolower($candidate), ['a', 'an', 'the', 'my', 'client', 'modern', 'new', 'professional', 'best', 'luxury'], true)) {
+                    $brand = Str::title($candidate);
+                }
+            }
+            if ($brand === '') {
+                $cleanWords = preg_replace('/\b(make|build|create|design|generate|website|site|landing|page|for|a|an|the|modern|new|with|and|featuring|smartphone|app)\b/i', '', $prompt);
+                $cleanWords = trim((string) preg_replace('/[,.;:!?]+.*$/', '', (string) $cleanWords));
+                $cleanWords = trim((string) preg_replace('/\s+/', ' ', $cleanWords));
+                $brand = $cleanWords !== '' ? Str::title(Str::limit($cleanWords, 26, '')) : 'Vertex Studio';
+            }
+        }
+
+        // 2. Detect Industry
+        $detectedIndustry = trim((string) $industry);
+        if ($detectedIndustry === '') {
+            $map = [
+                'Architecture & Real Estate' => ['real estate', 'property', 'residence', 'penthouse', 'architect', 'interior', 'villa', 'apartment', 'housing', 'estate', 'builder'],
+                'SaaS & Technology' => ['saas', 'software', 'analytics', 'cloud', 'ai', 'app', 'platform', 'startup', 'tech', 'api', 'dashboard', 'cyber', 'automation'],
+                'Restaurant & Cafe' => ['restaurant', 'cafe', 'coffee', 'dining', 'bakery', 'bistro', 'food', 'menu', 'chef', 'pizza', 'burger', 'roast', 'kitchen', 'tea'],
+                'Healthcare & Wellness' => ['clinic', 'health', 'medical', 'doctor', 'hospital', 'dental', 'dentist', 'wellness', 'spa', 'therapy', 'pharma', 'patient', 'care'],
+                'Fitness & Studio' => ['gym', 'fitness', 'yoga', 'pilates', 'training', 'workout', 'crossfit', 'muscle', 'coach', 'sauna', 'boxing', 'athlete'],
+                'E-Commerce & Retail' => ['shop', 'store', 'ecommerce', 'e-commerce', 'product', 'fashion', 'clothing', 'jewelry', 'jewellery', 'watch', 'retail', 'boutique', 'shoes', 'perfume', 'skincare', 'vivo', 'iphone', 'samsung', 'phone', 'smartphone', 'mobile', 'laptop', 'gadget', 'camera', 'earbuds', 'electronics', 'device'],
+                'Education & Coaching' => ['school', 'college', 'course', 'academy', 'learning', 'education', 'coaching', 'university', 'tutor', 'institute', 'class', 'bootcamp'],
+                'Finance & Consulting' => ['finance', 'consulting', 'advisory', 'law', 'legal', 'attorney', 'accounting', 'tax', 'investment', 'bank', 'insurance', 'wealth'],
+                'Hospitality & Travel' => ['hotel', 'resort', 'travel', 'tour', 'booking', 'vacation', 'flight', 'lodge', 'hospitality', 'villa'],
+                'Agency & Portfolio' => ['agency', 'portfolio', 'studio', 'creative', 'design', 'freelance', 'marketing', 'photography', 'video', 'developer'],
+            ];
+            $detectedIndustry = 'Agency & Portfolio';
+            foreach ($map as $label => $keywords) {
+                foreach ($keywords as $kw) {
+                    if (str_contains($lower, $kw)) {
+                        $detectedIndustry = $label;
+                        break 2;
+                    }
+                }
+            }
+        }
+
+        // 3. Extract custom items directly from user's prompt (e.g., "with rooms, spa, pool, and dining")
+        $customItems = $this->extractPromptItems($prompt);
+
+        // 4. Extract email/phone/location clues if mentioned
+        $contactEmail = 'hello@' . (Str::slug($brand) ?: 'studio') . '.com';
+        if (preg_match('/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/', $prompt, $em)) {
+            $contactEmail = $em[0];
+        }
+        $contactPhone = '+91 98250 42010';
+        if (preg_match('/(\+?\d[\d\s\-]{8,16}\d)/', $prompt, $ph)) {
+            $contactPhone = trim($ph[1]);
+        }
+
+        // 5. Build Palette matched to Industry + Prompt color hints + Style
+        $palette = $this->resolvePalette($detectedIndustry, $layoutStyle, $lower);
+
+        // 6. Determine Sections
+        $sections = array_values(array_intersect($requestedSections, array_keys(self::SECTION_CATALOG)));
+        if (empty($sections)) {
+            $sections = ['hero', 'stats', 'features', 'showcase', 'testimonials', 'faq', 'cta'];
+        }
+        $kwSections = [
+            'pricing' => ['pricing', 'plan', 'tier', 'membership', 'subscription', 'package', 'rate', 'cost', 'fee'],
+            'team' => ['team', 'doctor', 'chef', 'trainer', 'coach', 'founder', 'specialist', 'expert', 'lawyer', 'faculty', 'staff'],
+            'faq' => ['faq', 'question', 'answer', 'help'],
+            'showcase' => ['portfolio', 'case stud', 'gallery', 'menu', 'residence', 'listing', 'project', 'work', 'product', 'collection', 'room', 'course'],
+            'testimonials' => ['testimonial', 'review', 'feedback', 'client stor', 'patient stor', 'member stor'],
+            'stats' => ['stat', 'metric', 'kpi', 'number', 'impact', 'achievement'],
+        ];
+        foreach ($kwSections as $secKey => $words) {
+            foreach ($words as $w) {
+                if (str_contains($lower, $w) && ! in_array($secKey, $sections, true)) {
+                    $sections[] = $secKey;
+                }
+            }
+        }
+        if (! in_array('hero', $sections, true)) array_unshift($sections, 'hero');
+        if (! in_array('cta', $sections, true)) $sections[] = 'cta';
+        $ordered = array_values(array_intersect(array_keys(self::SECTION_CATALOG), $sections));
+
+        $copy = $this->buildIndustryCopy($detectedIndustry, $brand, $customItems, $prompt);
+
+        return [
+            'brand' => $brand,
+            'industry' => $detectedIndustry,
+            'style' => $layoutStyle,
+            'palette' => $palette,
+            'sections' => $ordered,
+            'custom_items' => $customItems,
+            'copy' => $copy,
+            'email' => $contactEmail,
+            'phone' => $contactPhone,
+        ];
+    }
+
+    protected function extractPromptItems(string $prompt): array
+    {
+        $items = [];
+        if (preg_match_all('/(?:with|featuring|including|include|offering|offer|services?:|pages?:|sections?:|highlights?:|menu:|plans?:)\s*([^.!?\n]{8,240})/i', $prompt, $matches)) {
+            $noise = [
+                'hero', 'hero banner', 'hero section', 'header', 'footer', 'navbar', 'nav', 'menu bar',
+                'stats', 'kpi', 'kpis', 'metrics', 'stat', 'stat strip', 'kpi metrics', 'key kpis',
+                'testimonials', 'testimonial', 'reviews', 'review', 'client reviews', 'client testimonials',
+                'faq', 'faqs', 'pricing', 'pricing plans', 'pricing table', 'pricing tiers', 'plan', 'plans',
+                'team', 'team section', 'contact', 'contact form', 'contact cta', 'cta', 'form',
+                'light mode', 'dark mode', 'light theme', 'dark theme', 'light layout', 'dark layout',
+                'modern', 'responsive', 'website', 'landing page', 'page', 'section', 'bold', 'clean', 'sleek',
+                'demo request form', 'appointment booking form', 'free trial form', 'table reservation form',
+                'project inquiry form', 'private viewing contact form', 'book a demo cta',
+            ];
+
+            foreach ($matches[1] as $chunk) {
+                $parts = preg_split('/\s*,\s*|\s+and\s+|\s*&\s*/i', trim($chunk));
+                foreach ($parts as $part) {
+                    $clean = trim(preg_replace('/^(a|an|the|our|key|core|full-width|full|modern|custom|interactive|transparent|featured|selected)\s+/i', '', $part));
+                    $clean = trim($clean, " \t\n\r\0\x0B.:;-");
+                    $low = strtolower($clean);
+                    if (strlen($clean) >= 3 && strlen($clean) <= 38 && ! in_array($low, $noise, true) && ! str_contains($low, 'form') && ! str_contains($low, 'cta')) {
+                        $items[] = Str::title($clean);
+                    }
+                }
+            }
+        }
+
+        return array_slice(array_values(array_unique($items)), 0, 6);
+    }
+
+    protected function resolvePalette(string $industry, string $style, string $lower): array
+    {
+        $palettes = [
+            'obsidian-gold' => [
+                'label' => 'Obsidian & Gold', 'is_light' => false,
+                'bg' => '#0b0d12', 'surface' => '#141821', 'surface_alt' => '#10141c',
+                'ink' => '#f8f5ef', 'muted' => '#9ca3af', 'border' => 'rgba(212,175,55,0.18)',
+                'accent' => '#d4af37', 'accent_2' => '#f59e0b', 'accent_ink' => '#0b0d12',
+                'font_display' => "'Playfair Display', Georgia, serif", 'font_body' => "'Plus Jakarta Sans', sans-serif",
+            ],
+            'executive-navy' => [
+                'label' => 'Executive Navy & Indigo', 'is_light' => false,
+                'bg' => '#090e1a', 'surface' => '#111a2e', 'surface_alt' => '#0d1424',
+                'ink' => '#f8fafc', 'muted' => '#94a3b8', 'border' => 'rgba(148,163,184,0.15)',
+                'accent' => '#4f46e5', 'accent_2' => '#0ea5e9', 'accent_ink' => '#ffffff',
+                'font_display' => "'Space Grotesk', sans-serif", 'font_body' => "'Inter', sans-serif",
+            ],
+            'espresso-amber' => [
+                'label' => 'Espresso & Warm Amber', 'is_light' => false,
+                'bg' => '#14100d', 'surface' => '#1f1814', 'surface_alt' => '#19130f',
+                'ink' => '#fbf6ef', 'muted' => '#b8a99a', 'border' => 'rgba(217,119,6,0.2)',
+                'accent' => '#d97706', 'accent_2' => '#f59e0b', 'accent_ink' => '#14100d',
+                'font_display' => "'Playfair Display', Georgia, serif", 'font_body' => "'Plus Jakarta Sans', sans-serif",
+            ],
+            'clinical-light' => [
+                'label' => 'Crisp White & Clinical Teal', 'is_light' => true,
+                'bg' => '#f8fafc', 'surface' => '#ffffff', 'surface_alt' => '#f1f5f9',
+                'ink' => '#0f172a', 'muted' => '#475569', 'border' => 'rgba(15,23,42,0.1)',
+                'accent' => '#0d9488', 'accent_2' => '#0284c7', 'accent_ink' => '#ffffff',
+                'font_display' => "'Plus Jakarta Sans', sans-serif", 'font_body' => "'Inter', sans-serif",
+            ],
+            'carbon-orange' => [
+                'label' => 'Carbon & Electric Ember', 'is_light' => false,
+                'bg' => '#0a0a0c', 'surface' => '#141418', 'surface_alt' => '#0f0f13',
+                'ink' => '#f9fafb', 'muted' => '#9ca3af', 'border' => 'rgba(249,115,22,0.2)',
+                'accent' => '#f97316', 'accent_2' => '#ef4444', 'accent_ink' => '#ffffff',
+                'font_display' => "'Space Grotesk', sans-serif", 'font_body' => "'Inter', sans-serif",
+            ],
+            'editorial-light' => [
+                'label' => 'Porcelain & Royal Navy', 'is_light' => true,
+                'bg' => '#faf9f7', 'surface' => '#ffffff', 'surface_alt' => '#f1f5f9',
+                'ink' => '#0f172a', 'muted' => '#475569', 'border' => 'rgba(15,23,42,0.09)',
+                'accent' => '#1e3a8a', 'accent_2' => '#2563eb', 'accent_ink' => '#ffffff',
+                'font_display' => "'Playfair Display', Georgia, serif", 'font_body' => "'Plus Jakarta Sans', sans-serif",
+            ],
+        ];
+
+        $chosen = match ($industry) {
+            'Architecture & Real Estate', 'Hospitality & Travel' => $palettes['obsidian-gold'],
+            'Restaurant & Cafe' => $palettes['espresso-amber'],
+            'Healthcare & Wellness' => $palettes['clinical-light'],
+            'Fitness & Studio' => $palettes['carbon-orange'],
+            'Education & Coaching', 'Finance & Consulting', 'E-Commerce & Retail' => $palettes['editorial-light'],
+            default => $palettes['executive-navy'],
+        };
+
+        // Honor explicit style or color hints from prompt
+        if (in_array($style, ['minimal', 'corporate'], true) || str_contains($lower, 'light mode') || str_contains($lower, 'light theme') || str_contains($lower, 'light layout')) {
+            $chosen['is_light'] = true;
+            $chosen['bg'] = '#f8fafc';
+            $chosen['surface'] = '#ffffff';
+            $chosen['surface_alt'] = '#f1f5f9';
+            $chosen['ink'] = '#0f172a';
+            $chosen['muted'] = '#475569';
+            $chosen['border'] = 'rgba(15,23,42,0.1)';
+            $chosen['accent_ink'] = '#ffffff';
+        } elseif (str_contains($lower, 'dark mode') || str_contains($lower, 'dark theme')) {
+            $chosen['is_light'] = false;
+            $chosen['bg'] = '#090e1a';
+            $chosen['surface'] = '#111a2e';
+            $chosen['surface_alt'] = '#0d1424';
+            $chosen['ink'] = '#f8fafc';
+            $chosen['muted'] = '#94a3b8';
+            $chosen['border'] = 'rgba(148,163,184,0.15)';
+        }
+
+        if (str_contains($lower, 'emerald') || str_contains($lower, 'green')) {
+            $chosen['accent'] = '#059669';
+            $chosen['accent_2'] = '#0d9488';
+        } elseif (str_contains($lower, 'gold') || str_contains($lower, 'luxury')) {
+            $chosen['accent'] = '#d4af37';
+            $chosen['accent_2'] = '#b45309';
+        } elseif (str_contains($lower, 'crimson') || str_contains($lower, 'red')) {
+            $chosen['accent'] = '#dc2626';
+            $chosen['accent_2'] = '#f97316';
+        } elseif (str_contains($lower, 'purple') || str_contains($lower, 'violet')) {
+            $chosen['accent'] = '#7c3aed';
+            $chosen['accent_2'] = '#4f46e5';
+        }
+
+        return $chosen;
+    }
+
+    protected function buildIndustryCopy(string $industry, string $brand, array $customItems, string $prompt): array
+    {
+        $catalog = [
+            'Architecture & Real Estate' => [
+                'eyebrow' => 'Signature Estates & Private Advisory',
+                'headline' => "Architectural Living Curated by {$brand}",
+                'sub' => 'Private penthouses, bespoke residences, and discreet real-estate acquisition tailored to families and global investors.',
+                'cta_1' => 'Book Private Viewing',
+                'cta_2' => 'Explore Residences',
+                'stats' => [['420', 'M+', 'Volume Sold'], ['98', '%', 'Client Satisfaction'], ['38', '', 'Signature Estates'], ['16', ' Yrs', 'Market Expertise']],
+                'default_features' => [
+                    ['Private Brokerage', 'Discreet sourcing and off-market representation for landmark residential and commercial assets.'],
+                    ['Architectural Curation', 'Spaces selected for timeless materiality, spatial proportion, and effortless natural light.'],
+                    ['Investment Advisory', 'Yield modeling, neighborhood intelligence, and full closing coordination under one roof.'],
+                ],
+                'pricing' => [
+                    ['Buyer Advisory', '1.5%', ['Off-market access', 'Valuation modeling', 'Inspection support']],
+                    ['Full Representation', '2.5%', ['Senior managing partner', 'Global marketing suite', 'Legal concierge']],
+                    ['Portfolio Mandate', 'Custom', ['Multi-asset strategy', 'Quarterly yield audits', 'Tax advisory sync']],
+                ],
+                'team' => [['Vikram Deshmukh', 'Managing Partner'], ['Elena Morales', 'Architectural Lead'], ['Rohan Mehta', 'Private Advisor']],
+                'quotes' => [
+                    ['“They secured our residence off-market before a single public listing appeared. Impeccable judgment.”', 'Ananya & Kabir Shah', 'Private Homeowners'],
+                    ['“Disciplined advisory and stunning property curation—our portfolio exceeded every target.”', 'Marcus Bennett', 'Director, Northbridge'],
+                ],
+                'faqs' => [
+                    ['Do you handle off-market acquisitions?', 'Yes. Over 40% of our completed transactions happen privately inside our registered buyer network.'],
+                    ['Can overseas clients arrange virtual viewings?', 'Absolutely—we host live 4K walkthroughs and deliver full floorplan dossiers within 24 hours.'],
+                ],
+            ],
+            'Restaurant & Cafe' => [
+                'eyebrow' => 'Wood-Fired Kitchen & Artisan Roastery',
+                'headline' => "Unforgettable Flavor & Warmth at {$brand}",
+                'sub' => 'Seasonal chef-crafted plates, small-batch espresso, and intimate candlelit dining made for unhurried evenings.',
+                'cta_1' => 'Reserve a Table',
+                'cta_2' => 'Explore Menu',
+                'stats' => [['4.9', '★', 'Guest Rating'], ['38', '', 'Seasonal Dishes'], ['100', '%', 'Local Harvest'], ['12', 'K+', 'Annual Guests']],
+                'default_features' => [
+                    ['Wood-Fired Plates', 'Menus evolve weekly with regional produce, coastal seafood, and blistered sourdough.'],
+                    ['Craft Beverage Bar', 'Single-origin espresso pours, botanical zero-proof pairings, and cellar selections.'],
+                    ['Private Dining', 'Hosted salon evenings for milestone celebrations, tastings, and executive dinners.'],
+                ],
+                'pricing' => [
+                    ['Midday Table', '$32', ['2-course seasonal plate', 'Artisan bread service', 'Espresso or tea']],
+                    ['Chef Tasting', '$78', ['5 curated courses', 'Amuse-bouche pairing', 'Signature dessert']],
+                    ['Private Salon', '$145', ['Custom group menu', 'Dedicated host', 'Curated beverage flight']],
+                ],
+                'team' => [['Chef Kabir Verma', 'Executive Chef'], ['Claire Laurent', 'Pastry Director'], ['Rhea Kapoor', 'Hospitality Lead']],
+                'quotes' => [
+                    ['“Every course felt intentional, warm, and deeply comforting—the finest dining room in town.”', 'Sonia Desai', 'Culinary Writer'],
+                    ['“Our ritual spot for morning espresso and memorable weekend dinners.”', 'Thomas Wright', 'Regular Guest'],
+                ],
+                'faqs' => [
+                    ['Do you offer vegetarian and gluten-free menus?', 'Yes—our kitchen crafts dedicated seasonal options tailored to any dietary request.'],
+                    ['How early should we book for weekends?', 'We recommend reserving 5–7 days in advance for Friday and Saturday dinner seating.'],
+                ],
+            ],
+            'Healthcare & Wellness' => [
+                'eyebrow' => 'Trusted Evidence-Based Care',
+                'headline' => "Compassionate Modern Medicine at {$brand}",
+                'sub' => 'Preventive diagnostics, board-certified specialists, and calm patient-first appointments designed around your wellbeing.',
+                'cta_1' => 'Book Appointment',
+                'cta_2' => 'View Specialties',
+                'stats' => [['25', 'K+', 'Patients Served'], ['18', '', 'Specialists'], ['15', ' min', 'Avg Wait Time'], ['4.9', '★', 'Care Rating']],
+                'default_features' => [
+                    ['Preventive Diagnostics', 'Comprehensive screenings and personalized care plans focused on long-term vitality.'],
+                    ['Specialist Consultations', 'Coordinated multi-disciplinary doctors collaborating seamlessly on every diagnosis.'],
+                    ['Digital Patient Portal', 'Fast online booking, instant lab results, and secure physician follow-ups.'],
+                ],
+                'pricing' => [
+                    ['Wellness Checkup', '$120', ['Complete blood panel', 'Physician briefing', 'Digital report']],
+                    ['Comprehensive Care', '$290', ['Full diagnostics', 'Nutrition roadmap', '6-month follow-up']],
+                    ['Family Annual', '$540', ['Up to 4 members', 'Priority slots', '24/7 nurse line']],
+                ],
+                'team' => [['Dr. Meera Joshi', 'Medical Director'], ['Dr. Sameer Rao', 'Lead Diagnostician'], ['Dr. Hannah Park', 'Preventive Care']],
+                'quotes' => [
+                    ['“Finally a clinic where doctors truly listen, explain every option clearly, and respect your time.”', 'Nikhil Malhotra', 'Patient Since 2022'],
+                    ['“Spotless facility, calm atmosphere, and genuinely caring specialists at every step.”', 'Sarah Jenkins', 'Verified Patient'],
+                ],
+                'faqs' => [
+                    ['Do you accept major health insurance?', 'Yes—our desk verifies coverage upfront and shares transparent billing before any procedure.'],
+                    ['Are same-day visits available?', 'We keep dedicated slots open daily for urgent consultations and tele-medicine follow-ups.'],
+                ],
+            ],
+            'Fitness & Studio' => [
+                'eyebrow' => 'High-Performance Training Club',
+                'headline' => "Push Past Every Limit at {$brand}",
+                'sub' => 'Precision strength coaching, metabolic conditioning, and recovery suites engineered for measurable transformation.',
+                'cta_1' => 'Claim Free Trial',
+                'cta_2' => 'View Programs',
+                'stats' => [['1,800', '+', 'Active Members'], ['24', '', 'Elite Coaches'], ['65', '+', 'Weekly Classes'], ['96', '%', 'Goal Completion']],
+                'default_features' => [
+                    ['Strength Training', 'Competition racks, calibrated plates, and progressive overload programming for every level.'],
+                    ['HIIT Conditioning', 'High-output coached sessions designed to elevate endurance, agility, and power.'],
+                    ['Recovery Suite', 'Infrared sauna, cold plunge, and mobility coaching to accelerate muscle restoration.'],
+                ],
+                'pricing' => [
+                    ['Essential', '$49/mo', ['Full gym floor access', 'Locker & shower lounge', 'Body composition scan']],
+                    ['Performance', '$89/mo', ['Unlimited coached classes', 'Sauna & recovery zone', 'Monthly coach check-in']],
+                    ['1-on-1 Elite', '$179/mo', ['Dedicated personal trainer', 'Custom nutrition macros', 'Priority booking']],
+                ],
+                'team' => [['Coach Arjun Sen', 'Head of Performance'], ['Tanya Gill', 'Mobility Specialist'], ['Marco Rivera', 'Strength Director']],
+                'quotes' => [
+                    ['“Best coaching energy and equipment I have experienced—dropped 11 kg and doubled my strength.”', 'Dev Patel', 'Member, 14 Months'],
+                    ['“Clean space, zero ego, and trainers who genuinely track your progress every week.”', 'Kiran Joshi', 'Performance Member'],
+                ],
+                'faqs' => [
+                    ['Can beginners join coached classes?', 'Yes! Every workout is scaled intelligently to match your current strength and mobility.'],
+                    ['Is there a lock-in contract?', 'Never—memberships run flexibly month-to-month with easy pause options.'],
+                ],
+            ],
+            'SaaS & Technology' => [
+                'eyebrow' => 'Intelligent Cloud Platform',
+                'headline' => "Ship Smarter & Move Faster With {$brand}",
+                'sub' => 'Unified analytics, automated workflows, and real-time operational clarity engineered for high-velocity teams.',
+                'cta_1' => 'Start Free Trial',
+                'cta_2' => 'Explore Features',
+                'stats' => [['99.99', '%', 'Uptime SLA'], ['14', 'K+', 'Teams Onboarded'], ['3.8', '×', 'Faster Shipping'], ['SOC 2', '', 'Type II Verified']],
+                'default_features' => [
+                    ['Real-Time Analytics', 'Track growth, funnels, and anomalies from one responsive command workspace.'],
+                    ['Smart Automations', 'Eliminate repetitive manual tasks with webhook triggers and multi-step approval flows.'],
+                    ['Enterprise Security', 'Role-aware controls, encrypted storage, and complete audit logging built natively.'],
+                ],
+                'pricing' => [
+                    ['Starter', '$29/mo', ['5 team seats', 'Core dashboards', 'Email support']],
+                    ['Growth', '$89/mo', ['Unlimited workflows', 'Custom domains', 'Priority SLA']],
+                    ['Enterprise', 'Custom', ['SSO & audit trails', 'Dedicated architect', 'Custom SLA']],
+                ],
+                'team' => [['Arjun Nair', 'CEO & Co-Founder'], ['Maya Lin', 'VP Engineering'], ['David Chen', 'Design Lead']],
+                'quotes' => [
+                    ['“Our leadership replaced four brittle tools with one calm, accurate command board.”', 'Priya Kulkarni', 'COO, HorizonPay'],
+                    ['“Fastest enterprise software rollout we have run all year—instant team adoption.”', 'Daniel Brooks', 'VP Ops, VectorGrid'],
+                ],
+                'faqs' => [
+                    ['Is there a free trial?', 'Yes—every workspace includes a 14-day full-feature trial with no credit card needed.'],
+                    ['Can we integrate our existing API?', 'Absolutely. Connect via REST, webhooks, or our lightweight SDK in minutes.'],
+                ],
+            ],
+        ];
+
+        $fallback = [
+            'eyebrow' => 'Crafted Digital Excellence',
+            'headline' => "Elevate Your Brand Experience With {$brand}",
+            'sub' => 'Bespoke strategy, refined visual craft, and reliable execution built to convert visitors into lasting clients.',
+            'cta_1' => 'Start a Project',
+            'cta_2' => 'Explore Services',
+            'stats' => [['140', '+', 'Projects Delivered'], ['99', '%', 'Client Retention'], ['4.3', '×', 'Avg Growth Lift'], ['24/7', '', 'Dedicated Support']],
+            'default_features' => [
+                ['Strategic Planning', 'Clear messaging architecture and conversion mapping tailored to your exact audience.'],
+                ['Bespoke Execution', 'Sharp typography, harmonious colors, and polished responsive engineering on every device.'],
+                ['Continuous Optimization', 'Ongoing updates, speed tuning, and structured growth improvements after launch.'],
+            ],
+            'pricing' => [
+                ['Essential', '$1,200', ['Custom responsive site', 'Core pages & SEO', 'Launch support']],
+                ['Professional', '$2,600', ['Full CMS & workflow', 'Interactive modules', 'Priority QA']],
+                ['Partner', 'Custom', ['Multi-site ecosystem', 'Dedicated sprints', 'Ongoing SLA']],
+            ],
+            'team' => [['Krishna Ramanuj', 'Principal Architect'], ['Neha Deshpande', 'Creative Director'], ['Raghav Tiwari', 'Engineering Lead']],
+            'quotes' => [
+                ['“The polish, speed, and attention to detail instantly raised how clients perceive our brand.”', 'Ritu Agarwal', 'Founder, Lumina'],
+                ['“Our inquiries more than doubled within the first month after launching the new site.”', 'James Oliver', 'Director, Northstar']],
+            'faqs' => [
+                ['How long does delivery take?', 'Most flagship sites move from kickoff to live launch within 2–4 structured weeks.'],
+                ['Will it look great on mobile?', 'Yes—every section is engineered mobile-first and verified across phones, tablets, and desktops.'],
+            ],
+        ];
+
+        $data = $catalog[$industry] ?? $fallback;
+
+        // Replace / enrich features & showcase directly with items parsed from user's prompt!
+        if (count($customItems) >= 2) {
+            $data['features'] = [];
+            foreach (array_slice($customItems, 0, 6) as $item) {
+                $data['features'][] = [
+                    $item,
+                    "Tailored {$item} crafted specifically for {$brand}—combining refined presentation, responsive usability, and measurable value.",
+                ];
+            }
+        } else {
+            $data['features'] = $data['default_features'];
+        }
+
+        $data['showcase'] = [];
+        foreach (array_slice($data['features'], 0, 6) as $idx => [$t, $d]) {
+            $tag = $idx % 2 === 0 ? 'Signature' : 'Featured';
+            $data['showcase'][] = [$t, $d, $tag];
+        }
+
+        $data['prompt_excerpt'] = Str::limit(trim($prompt), 160);
+
+        return $data;
+    }
+
+    protected function svgIcon(int $idx): string
+    {
+        $icons = [
+            '<path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 22 12 18.27 5.82 22 7 14.14l-5-4.87 6.91-1.01L12 2z"/>',
+            '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M9 21V9"/>',
+            '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
+            '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+            '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+            '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+        ];
+        $path = $icons[$idx % count($icons)];
+        return "<svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{$path}</svg>";
+    }
+
+    protected function buildMasterHtml(array $ctx, string $prompt): string
+    {
+        $p = $ctx['palette'];
+        $brand = e($ctx['brand']);
+        $industry = e($ctx['industry']);
+        $c = $ctx['copy'];
+        $year = date('Y');
+        $email = e($ctx['email']);
+        $phone = e($ctx['phone']);
+
+        $variant = abs(crc32($prompt . '|' . microtime(true) . '|' . mt_rand(1, 99999))) % 5;
+        if ($variant === 3 && ! $p['is_light']) {
+            $p['bg'] = '#fafaf9';
+            $p['surface'] = '#ffffff';
+            $p['surface_alt'] = '#f4f4f5';
+            $p['ink'] = '#0f172a';
+            $p['muted'] = '#52525b';
+            $p['border'] = 'rgba(15, 23, 42, 0.1)';
+            $p['is_light'] = true;
+            $p['font_display'] = "'Playfair Display', Georgia, serif";
+        } elseif ($variant === 1) {
+            $p['font_display'] = "'Space Grotesk', 'Plus Jakarta Sans', sans-serif";
+        }
+
+        $navBg = $p['is_light'] ? 'rgba(248,250,252,0.88)' : 'rgba(9,12,20,0.8)';
+        $heroGlow = $p['is_light']
+            ? "radial-gradient(circle at 12% 10%, rgba(14,165,233,0.12), transparent 48%), radial-gradient(circle at 88% 20%, rgba(79,70,229,0.08), transparent 45%), {$p['bg']}"
+            : "radial-gradient(circle at 14% 12%, color-mix(in srgb, {$p['accent']} 26%, transparent), transparent 46%), radial-gradient(circle at 86% 24%, color-mix(in srgb, {$p['accent_2']} 18%, transparent), transparent 44%), {$p['bg']}";
+
+        $initials = strtoupper(substr(preg_replace('/[^A-Za-z]/', '', $ctx['brand']) ?: 'PX', 0, 2));
+
+        $sections = '';
+
+        // HERO
+        if (in_array('hero', $ctx['sections'], true)) {
+            $pillList = '';
+            foreach (array_slice($c['features'], 0, 3) as [$ft]) {
+                $pillList .= "<div class=\"mock-row\"><span class=\"mock-dot\"></span><strong>{$this->e($ft)}</strong><span class=\"mock-tag\">Active</span></div>";
+            }
+
+            if ($variant === 1 || $variant === 3) {
+                $sections .= <<<HTML
+                <section class="hero hero-centered">
+                    <div class="container" style="max-width:860px;text-align:center;">
+                        <span class="eyebrow"><span class="pulse-dot"></span>{$this->e($c['eyebrow'])}</span>
+                        <h1 style="margin-left:auto;margin-right:auto;">{$this->e($c['headline'])}</h1>
+                        <p class="lead" style="margin-left:auto;margin-right:auto;">{$this->e($c['sub'])}</p>
+                        <div class="btn-row" style="justify-content:center;">
+                            <a href="#contact" class="btn btn-primary">{$this->e($c['cta_1'])} <span>&rarr;</span></a>
+                            <a href="#features" class="btn btn-ghost">{$this->e($c['cta_2'])}</a>
+                        </div>
+                        <div class="bento-strip">
+                            <div class="p-metric"><strong>{$this->e($c['stats'][0][0] . $c['stats'][0][1])}</strong><span>{$this->e($c['stats'][0][2])}</span></div>
+                            <div class="p-metric"><strong>{$this->e($c['stats'][1][0] . $c['stats'][1][1])}</strong><span>{$this->e($c['stats'][1][2])}</span></div>
+                            <div class="p-metric"><strong>4.9/5</strong><span>Client Rating</span></div>
+                        </div>
+                    </div>
+                </section>
+                HTML;
+            } else {
+                $heroGridClass = $variant === 2 ? 'hero-grid hero-reversed' : 'hero-grid';
+                $sections .= <<<HTML
+                <section class="hero">
+                    <div class="container {$heroGridClass}">
+                        <div class="reveal">
+                            <span class="eyebrow"><span class="pulse-dot"></span>{$this->e($c['eyebrow'])}</span>
+                            <h1>{$this->e($c['headline'])}</h1>
+                            <p class="lead">{$this->e($c['sub'])}</p>
+                            <div class="btn-row">
+                                <a href="#contact" class="btn btn-primary">{$this->e($c['cta_1'])} <span>&rarr;</span></a>
+                                <a href="#features" class="btn btn-ghost">{$this->e($c['cta_2'])}</a>
+                            </div>
+                            <div class="trust-row">
+                                <div class="stars">★★★★★</div>
+                                <span>Rated <strong>4.9/5</strong> &bull; Trusted across {$industry}</span>
+                            </div>
+                        </div>
+
+                        <div class="hero-visual reveal delay-1">
+                            <div class="hero-panel">
+                                <div class="panel-head">
+                                    <div class="panel-brand"><span class="monogram">{$this->e($initials)}</span><div><strong>{$brand}</strong><small>{$industry}</small></div></div>
+                                    <span class="status-pill">● Live</span>
+                                </div>
+                                <div class="panel-metrics">
+                                    <div class="p-metric"><strong>{$this->e($c['stats'][0][0] . $c['stats'][0][1])}</strong><span>{$this->e($c['stats'][0][2])}</span></div>
+                                    <div class="p-metric"><strong>{$this->e($c['stats'][1][0] . $c['stats'][1][1])}</strong><span>{$this->e($c['stats'][1][2])}</span></div>
+                                </div>
+                                <div class="mock-list">{$pillList}</div>
+                                <div class="panel-foot">
+                                    <span>Tailored Architecture</span>
+                                    <span style="color:{$p['accent_2']};font-weight:700;">Verified ✓</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+                HTML;
+            }
+        }
+
+        // STATS
+        if (in_array('stats', $ctx['sections'], true)) {
+            $statHtml = '';
+            foreach ($c['stats'] as [$num, $suffix, $label]) {
+                $isNumeric = is_numeric(str_replace([',', '.'], '', $num));
+                if ($isNumeric) {
+                    $cleanNum = str_replace(',', '', $num);
+                    $statHtml .= "<div class=\"stat\"><strong data-count=\"{$this->e($cleanNum)}\" data-suffix=\"{$this->e($suffix)}\">{$this->e($num . $suffix)}</strong><span>{$this->e($label)}</span></div>";
+                } else {
+                    $statHtml .= "<div class=\"stat\"><strong>{$this->e($num . $suffix)}</strong><span>{$this->e($label)}</span></div>";
+                }
+            }
+            $sections .= "<section class=\"stats-band\"><div class=\"container stats-grid\">{$statHtml}</div></section>";
+        }
+
+        // FEATURES / SERVICES
+        if (in_array('features', $ctx['sections'], true)) {
+            $cards = '';
+            foreach ($c['features'] as $i => [$title, $desc]) {
+                $num = str_pad((string) ($i + 1), 2, '0', STR_PAD_LEFT);
+                $icon = $this->svgIcon($i);
+                $cards .= <<<HTML
+                <div class="card reveal">
+                    <div class="card-top">
+                        <div class="icon-box">{$icon}</div>
+                        <span class="card-num">{$num}</span>
+                    </div>
+                    <h3>{$this->e($title)}</h3>
+                    <p>{$this->e($desc)}</p>
+                </div>
+                HTML;
+            }
+            $cols = ($variant === 1 || $variant === 3 || $variant === 4) ? 'grid-2' : 'grid-3';
+            $sections .= <<<HTML
+            <section id="features" class="section">
+                <div class="container">
+                    <div class="section-head reveal">
+                        <span class="kicker">Tailored Capabilities</span>
+                        <h2>Everything {$brand} delivers</h2>
+                        <p>Purpose-built offerings aligned directly to your brief and audience expectations.</p>
+                    </div>
+                    <div class="{$cols}">{$cards}</div>
+                </div>
+            </section>
+            HTML;
+        }
+
+        // FILTERABLE SHOWCASE
+        if (in_array('showcase', $ctx['sections'], true)) {
+            $items = '';
+            foreach ($c['showcase'] as $i => [$title, $desc, $tag]) {
+                $grad = $i % 2 === 0
+                    ? "linear-gradient(135deg, {$p['accent']} 0%, {$p['surface']} 100%)"
+                    : "linear-gradient(135deg, {$p['accent_2']} 0%, {$p['surface']} 100%)";
+                $items .= <<<HTML
+                <article class="showcase-card reveal" data-cat="{$this->e(strtolower($tag))}">
+                    <div class="showcase-art" style="background:{$grad};">
+                        <span class="art-tag">{$this->e($tag)}</span>
+                        <span class="art-num">0{$this->e((string)($i + 1))}</span>
+                    </div>
+                    <div class="showcase-body">
+                        <h3>{$this->e($title)}</h3>
+                        <p>{$this->e($desc)}</p>
+                    </div>
+                </article>
+                HTML;
+            }
+            $sections .= <<<HTML
+            <section id="showcase" class="section alt">
+                <div class="container">
+                    <div class="section-head-row reveal">
+                        <div>
+                            <span class="kicker">Featured Highlights</span>
+                            <h2>Selected experiences &amp; work</h2>
+                        </div>
+                        <div class="filter-pills">
+                            <button type="button" class="pill active" data-filter="all">All</button>
+                            <button type="button" class="pill" data-filter="signature">Signature</button>
+                            <button type="button" class="pill" data-filter="featured">Featured</button>
+                        </div>
+                    </div>
+                    <div class="grid-3" id="showcaseGrid">{$items}</div>
+                </div>
+            </section>
+            HTML;
+        }
+
+        // PRICING
+        if (in_array('pricing', $ctx['sections'], true)) {
+            $tiers = '';
+            foreach ($c['pricing'] as $i => [$name, $price, $perks]) {
+                $feat = $i === 1 ? ' featured' : '';
+                $badge = $i === 1 ? '<span class="popular-tag">Most Popular</span>' : '';
+                $btnCls = $i === 1 ? 'btn-primary' : 'btn-ghost';
+                $list = implode('', array_map(fn ($pk) => "<li><span class=\"check\">✓</span>{$this->e($pk)}</li>", $perks));
+                $tiers .= <<<HTML
+                <div class="card price-card{$feat} reveal">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <span class="kicker" style="margin:0;">{$this->e($name)}</span>{$badge}
+                    </div>
+                    <div class="price">{$this->e($price)}</div>
+                    <ul class="perks">{$list}</ul>
+                    <a href="#contact" class="btn {$btnCls}" style="width:100%;justify-content:center;">Get Started</a>
+                </div>
+                HTML;
+            }
+            $sections .= <<<HTML
+            <section id="pricing" class="section">
+                <div class="container">
+                    <div class="section-head reveal">
+                        <span class="kicker">Transparent Pricing</span>
+                        <h2>Simple, clear engagement tiers</h2>
+                    </div>
+                    <div class="grid-3">{$tiers}</div>
+                </div>
+            </section>
+            HTML;
+        }
+
+        // TEAM
+        if (in_array('team', $ctx['sections'], true)) {
+            $members = '';
+            foreach ($c['team'] as [$name, $role]) {
+                $parts = explode(' ', str_replace('Dr. ', '', $name));
+                $ini = strtoupper(substr($parts[0], 0, 1) . substr($parts[1] ?? $parts[0], 0, 1));
+                $members .= "<div class=\"card team-card reveal\"><div class=\"team-avatar\">{$this->e($ini)}</div><h3>{$this->e($name)}</h3><p>{$this->e($role)}</p></div>";
+            }
+            $sections .= <<<HTML
+            <section id="team" class="section alt">
+                <div class="container">
+                    <div class="section-head reveal">
+                        <span class="kicker">Leadership</span>
+                        <h2>The specialists behind {$brand}</h2>
+                    </div>
+                    <div class="grid-3">{$members}</div>
+                </div>
+            </section>
+            HTML;
+        }
+
+        // TESTIMONIALS
+        if (in_array('testimonials', $ctx['sections'], true)) {
+            $quotes = '';
+            foreach ($c['quotes'] as [$q, $author, $role]) {
+                $quotes .= "<div class=\"card quote-card reveal\"><div class=\"stars\">★★★★★</div><p class=\"quote\">{$this->e($q)}</p><div class=\"author\"><strong>{$this->e($author)}</strong><span>{$this->e($role)}</span></div></div>";
+            }
+            $sections .= <<<HTML
+            <section id="reviews" class="section">
+                <div class="container">
+                    <div class="section-head reveal">
+                        <span class="kicker">Client Reviews</span>
+                        <h2>Stories from people we serve</h2>
+                    </div>
+                    <div class="grid-2">{$quotes}</div>
+                </div>
+            </section>
+            HTML;
+        }
+
+        // FAQ
+        if (in_array('faq', $ctx['sections'], true)) {
+            $faqs = '';
+            foreach ($c['faqs'] as [$q, $a]) {
+                $faqs .= "<details class=\"faq-item reveal\"><summary>{$this->e($q)}<span class=\"faq-icon\">+</span></summary><p>{$this->e($a)}</p></details>";
+            }
+            $sections .= <<<HTML
+            <section id="faq" class="section alt">
+                <div class="container" style="max-width:820px;">
+                    <div class="section-head reveal" style="text-align:center;margin-left:auto;margin-right:auto;">
+                        <span class="kicker">FAQ</span>
+                        <h2>Common questions, clearly answered</h2>
+                    </div>
+                    <div class="faq-list">{$faqs}</div>
+                </div>
+            </section>
+            HTML;
+        }
+
+        // INTERACTIVE CONTACT FORM
+        if (in_array('cta', $ctx['sections'], true)) {
+            $sections .= <<<HTML
+            <section id="contact" class="section">
+                <div class="container contact-grid reveal">
+                    <div>
+                        <span class="kicker">Get In Touch</span>
+                        <h2>Ready to begin with {$brand}?</h2>
+                        <p class="lead" style="margin-top:12px;">Send us a quick note about your goals and our team will respond within one business day.</p>
+                        <div class="contact-meta">
+                            <div><strong>Email</strong><span>{$email}</span></div>
+                            <div><strong>Phone</strong><span>{$phone}</span></div>
+                            <div><strong>Sector</strong><span>{$industry}</span></div>
+                        </div>
+                    </div>
+
+                    <form class="contact-form" id="inquiryForm">
+                        <div class="fg"><label>Full Name</label><input type="text" required placeholder="Your name"></div>
+                        <div class="fg"><label>Email Address</label><input type="email" required placeholder="you@example.com"></div>
+                        <div class="fg"><label>How can we help?</label><textarea required placeholder="Tell us about your project or booking request..."></textarea></div>
+                        <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">{$this->e($c['cta_1'])}</button>
+                        <div id="formSuccess" class="form-ok" style="display:none;">✓ Thank you! Your inquiry has been received by {$brand}.</div>
+                    </form>
+                </div>
+            </section>
+            HTML;
+        }
+
+        return <<<HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{$brand} — {$industry}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:{$p['bg']};--surface:{$p['surface']};--surface-alt:{$p['surface_alt']};
+  --ink:{$p['ink']};--muted:{$p['muted']};--border:{$p['border']};
+  --accent:{$p['accent']};--accent2:{$p['accent_2']};--accent-ink:{$p['accent_ink']};
+  --fd:{$p['font_display']};--fb:{$p['font_body']};
+}
+*,*::before,*::after{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;font-family:var(--fb);background:var(--bg);color:var(--ink);line-height:1.65;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+.container{max-width:1180px;margin:0 auto;padding:0 24px}
+
+header{position:sticky;top:0;z-index:60;background:{$navBg};backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid var(--border)}
+.nav{display:flex;align-items:center;justify-content:space-between;height:74px;gap:16px}
+.logo{display:flex;align-items:center;gap:11px;font-weight:800;font-size:1.1rem;letter-spacing:-0.02em}
+.monogram{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--accent),var(--accent2));color:var(--accent-ink);display:grid;place-items:center;font-weight:800;font-size:0.8rem;flex-shrink:0}
+.nav-links{display:flex;align-items:center;gap:26px;font-size:0.88rem;font-weight:600;color:var(--muted)}
+.nav-links a:hover{color:var(--ink)}
+.nav-actions{display:flex;align-items:center;gap:10px}
+.burger{display:none;background:none;border:1px solid var(--border);color:var(--ink);width:38px;height:38px;border-radius:9px;font-size:1.1rem;cursor:pointer}
+
+.btn{display:inline-flex;align-items:center;gap:8px;padding:12px 22px;border-radius:11px;font-weight:700;font-size:0.9rem;border:1px solid transparent;cursor:pointer;transition:transform .2s ease,box-shadow .2s ease,border-color .2s ease}
+.btn-primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:var(--accent-ink);box-shadow:0 12px 28px -12px var(--accent)}
+.btn-primary:hover{transform:translateY(-2px);box-shadow:0 18px 36px -12px var(--accent)}
+.btn-ghost{background:var(--surface);border-color:var(--border);color:var(--ink)}
+.btn-ghost:hover{border-color:var(--accent)}
+
+.hero{padding:92px 0 84px;background:{$heroGlow};border-bottom:1px solid var(--border)}
+.hero-grid{display:grid;grid-template-columns:1.15fr 0.85fr;gap:48px;align-items:center}
+.hero-reversed .hero-visual{order:-1}
+.hero-centered{padding:104px 0 76px}
+.bento-strip{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:38px;text-align:left}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+@media(max-width:760px){.bento-strip,.grid-2{grid-template-columns:1fr}}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;padding:6px 13px;border-radius:999px;font-size:0.74rem;font-weight:700;letter-spacing:0.09em;text-transform:uppercase;color:var(--accent2);border:1px solid var(--border);background:var(--surface)}
+.pulse-dot{width:7px;height:7px;border-radius:50%;background:var(--accent2);box-shadow:0 0 10px var(--accent2)}
+h1{font-family:var(--fd);font-size:clamp(2.35rem,4.6vw,3.85rem);line-height:1.06;letter-spacing:-0.03em;margin:18px 0 18px;font-weight:800}
+h2{font-family:var(--fd);font-size:clamp(1.75rem,3.1vw,2.55rem);line-height:1.12;letter-spacing:-0.025em;margin:8px 0 0;font-weight:800}
+h3{font-size:1.12rem;margin:0 0 8px;font-weight:700}
+.lead{font-size:1.08rem;color:var(--muted);max-width:56ch;margin:0 0 28px}
+.btn-row{display:flex;gap:12px;flex-wrap:wrap}
+.trust-row{display:flex;align-items:center;gap:12px;margin-top:26px;font-size:0.86rem;color:var(--muted)}
+.stars{color:#f59e0b;letter-spacing:2px;font-size:0.95rem}
+
+.hero-panel{background:var(--surface);border:1px solid var(--border);border-radius:22px;padding:28px;box-shadow:0 28px 70px -30px rgba(0,0,0,0.45)}
+.panel-head{display:flex;align-items:center;justify-content:space-between;padding-bottom:18px;border-bottom:1px solid var(--border)}
+.panel-brand{display:flex;align-items:center;gap:11px}
+.panel-brand strong{display:block;font-size:0.98rem}
+.panel-brand small{color:var(--muted);font-size:0.76rem}
+.status-pill{font-size:0.74rem;font-weight:700;padding:4px 10px;border-radius:999px;background:rgba(16,185,129,0.14);color:#10b981}
+.panel-metrics{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:20px 0}
+.p-metric{padding:16px;border-radius:14px;background:var(--surface-alt);border:1px solid var(--border)}
+.p-metric strong{display:block;font-size:1.65rem;font-weight:800;line-height:1.1}
+.p-metric span{font-size:0.76rem;color:var(--muted)}
+.mock-list{display:flex;flex-direction:column;gap:10px}
+.mock-row{display:flex;align-items:center;gap:10px;padding:11px 14px;border-radius:12px;background:var(--surface-alt);border:1px solid var(--border);font-size:0.86rem}
+.mock-dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.mock-tag{margin-left:auto;font-size:0.72rem;font-weight:700;color:var(--accent2)}
+.panel-foot{display:flex;justify-content:space-between;margin-top:18px;padding-top:14px;border-top:1px solid var(--border);font-size:0.78rem;color:var(--muted)}
+
+.stats-band{padding:40px 0;background:var(--surface-alt);border-bottom:1px solid var(--border)}
+.stats-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:24px;text-align:center}
+.stat strong{display:block;font-size:2rem;font-weight:800;letter-spacing:-0.03em}
+.stat span{font-size:0.84rem;color:var(--muted);font-weight:500}
+
+.section{padding:86px 0}
+.section.alt{background:var(--surface-alt);border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
+.section-head{margin-bottom:42px;max-width:640px}
+.section-head p{color:var(--muted);margin:10px 0 0;font-size:0.98rem}
+.section-head-row{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;flex-wrap:wrap;margin-bottom:36px}
+.kicker{display:inline-block;font-size:0.74rem;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:var(--accent)}
+.grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:22px}
+.grid-2{display:grid;grid-template-columns:repeat(2,1fr);gap:22px}
+
+.card{background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:28px;transition:transform .22s ease,border-color .22s ease,box-shadow .22s ease}
+.card:hover{transform:translateY(-4px);border-color:var(--accent);box-shadow:0 20px 44px -26px rgba(0,0,0,0.45)}
+.card p{margin:0;color:var(--muted);font-size:0.93rem}
+.card-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}
+.icon-box{width:46px;height:46px;border-radius:12px;display:grid;place-items:center;background:var(--surface-alt);border:1px solid var(--border);color:var(--accent2)}
+.card-num{font-size:0.76rem;font-weight:700;color:var(--muted);letter-spacing:0.08em}
+
+.filter-pills{display:flex;gap:8px;flex-wrap:wrap}
+.pill{padding:7px 14px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:0.8rem;font-weight:700;cursor:pointer}
+.pill.active{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+
+.showcase-card{background:var(--surface);border:1px solid var(--border);border-radius:18px;overflow:hidden;transition:transform .22s ease,border-color .22s ease}
+.showcase-card:hover{transform:translateY(-4px);border-color:var(--accent)}
+.showcase-art{height:160px;padding:20px;display:flex;justify-content:space-between;align-items:flex-end;color:#fff}
+.art-tag{font-size:0.72rem;font-weight:700;padding:4px 10px;border-radius:999px;background:rgba(0,0,0,0.35);backdrop-filter:blur(8px);letter-spacing:.06em;text-transform:uppercase}
+.art-num{font-size:2rem;font-weight:800;opacity:0.45;line-height:1}
+.showcase-body{padding:22px}
+.showcase-body p{margin:0;color:var(--muted);font-size:0.9rem}
+
+.price-card{display:flex;flex-direction:column;gap:14px}
+.price-card.featured{border-color:var(--accent);box-shadow:0 24px 50px -28px var(--accent)}
+.popular-tag{font-size:0.68rem;font-weight:800;padding:3px 9px;border-radius:999px;background:var(--accent);color:var(--accent-ink);text-transform:uppercase}
+.price{font-size:2.3rem;font-weight:800;letter-spacing:-0.03em}
+.perks{list-style:none;padding:0;margin:4px 0 12px;display:flex;flex-direction:column;gap:9px;font-size:0.9rem;color:var(--muted);flex:1}
+.check{color:#10b981;font-weight:800;margin-right:8px}
+
+.team-card{text-align:center}
+.team-avatar{width:68px;height:68px;border-radius:18px;margin:0 auto 14px;background:linear-gradient(135deg,var(--accent),var(--accent2));color:var(--accent-ink);display:grid;place-items:center;font-weight:800;font-size:1.3rem}
+
+.quote-card{display:flex;flex-direction:column;justify-content:space-between;gap:18px}
+.quote{font-size:1.05rem;color:var(--ink)!important;line-height:1.68;font-weight:500}
+.author strong{display:block;font-size:0.93rem}
+.author span{font-size:0.8rem;color:var(--muted)}
+
+.faq-list{display:flex;flex-direction:column;gap:12px}
+.faq-item{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px 22px}
+.faq-item summary{list-style:none;display:flex;justify-content:space-between;align-items:center;font-weight:700;cursor:pointer;font-size:0.98rem}
+.faq-item summary::-webkit-details-marker{display:none}
+.faq-icon{font-size:1.3rem;color:var(--accent2);transition:transform .2s ease}
+.faq-item[open] .faq-icon{transform:rotate(45deg)}
+.faq-item p{color:var(--muted);margin:12px 0 0;font-size:0.92rem}
+
+.contact-grid{display:grid;grid-template-columns:1fr 1fr;gap:48px;align-items:center}
+.contact-meta{display:grid;gap:12px;margin-top:24px}
+.contact-meta div{display:flex;justify-content:space-between;padding:12px 16px;border-radius:12px;background:var(--surface);border:1px solid var(--border);font-size:0.88rem}
+.contact-meta span{color:var(--muted)}
+.contact-form{background:var(--surface);border:1px solid var(--border);border-radius:20px;padding:30px;display:flex;flex-direction:column;gap:15px}
+.fg{display:flex;flex-direction:column;gap:6px}
+.fg label{font-size:0.78rem;font-weight:700;color:var(--muted)}
+.fg input,.fg textarea{width:100%;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-alt);color:var(--ink);font-family:inherit;font-size:0.92rem;outline:none}
+.fg input:focus,.fg textarea:focus{border-color:var(--accent)}
+.fg textarea{min-height:110px;resize:vertical}
+.form-ok{padding:12px 14px;border-radius:10px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.35);color:#10b981;font-size:0.86rem;font-weight:600;text-align:center}
+
+footer{padding:36px 0;border-top:1px solid var(--border);background:var(--surface-alt);font-size:0.85rem;color:var(--muted)}
+.foot-row{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+
+.reveal{opacity:0;transform:translateY(18px);transition:opacity .6s ease,transform .6s cubic-bezier(.22,1,.36,1)}
+.reveal.in{opacity:1;transform:none}
+.delay-1{transition-delay:.08s}
+
+@media(max-width:940px){
+  .hero-grid,.grid-3,.grid-2,.stats-grid,.contact-grid{grid-template-columns:1fr}
+  .nav-links{display:none;position:absolute;top:74px;left:0;right:0;flex-direction:column;padding:18px;background:var(--surface);border-bottom:1px solid var(--border)}
+  .nav-links.open{display:flex}
+  .burger{display:grid;place-items:center}
+  .hero{padding:60px 0}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="container nav">
+    <a href="#" class="logo"><span class="monogram">{$this->e($initials)}</span>{$brand}</a>
+    <nav class="nav-links" id="navLinks">
+      <a href="#features">Services</a>
+      <a href="#showcase">Highlights</a>
+      <a href="#faq">FAQ</a>
+      <a href="#contact">Contact</a>
+    </nav>
+    <div class="nav-actions">
+      <a href="#contact" class="btn btn-primary" style="padding:9px 18px;font-size:0.83rem;">{$this->e($c['cta_1'])}</a>
+      <button class="burger" id="burgerBtn" aria-label="Menu">☰</button>
+    </div>
+  </div>
+</header>
+
+<main>{$sections}</main>
+
+<footer>
+  <div class="container foot-row">
+    <div><strong style="color:var(--ink);">{$brand}</strong> &mdash; {$industry}</div>
+    <div>{$email} &bull; {$phone}</div>
+    <div>&copy; {$year} {$brand}. All rights reserved.</div>
+  </div>
+</footer>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  const burger = document.getElementById('burgerBtn');
+  const nav = document.getElementById('navLinks');
+  if (burger && nav) burger.addEventListener('click', () => nav.classList.toggle('open'));
+
+  const obs = new IntersectionObserver((entries) => {
+    entries.forEach(en => {
+      if (en.isIntersecting) {
+        en.target.classList.add('in');
+        en.target.querySelectorAll('[data-count]').forEach(el => {
+          if (el.dataset.done) return;
+          el.dataset.done = '1';
+          const target = parseFloat(el.dataset.count) || 0;
+          const suffix = el.dataset.suffix || '';
+          const isFloat = String(el.dataset.count).includes('.');
+          const start = performance.now();
+          const tick = (now) => {
+            const p = Math.min(1, (now - start) / 900);
+            const v = target * (1 - Math.pow(1 - p, 3));
+            el.textContent = (isFloat ? v.toFixed(1) : Math.round(v).toLocaleString()) + suffix;
+            if (p < 1) requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
+      }
+    });
+  }, { threshold: 0.12 });
+  document.querySelectorAll('.reveal').forEach(el => obs.observe(el));
+
+  document.querySelectorAll('.pill[data-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.pill[data-filter]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const f = btn.dataset.filter;
+      document.querySelectorAll('#showcaseGrid .showcase-card').forEach(card => {
+        card.style.display = (f === 'all' || card.dataset.cat === f) ? '' : 'none';
+      });
+    });
+  });
+
+  const form = document.getElementById('inquiryForm');
+  const ok = document.getElementById('formSuccess');
+  if (form && ok) {
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      ok.style.display = 'block';
+      form.reset();
+    });
+  }
+});
+</script>
+</body>
+</html>
+HTML;
+    }
+
+    protected function e(string $value): string
+    {
+        return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+    }
+}
