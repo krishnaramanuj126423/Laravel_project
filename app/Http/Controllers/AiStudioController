@@ -1,0 +1,289 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\AiGeneration;
+use App\Models\Category;
+use App\Models\ClientWebsite;
+use App\Models\Content;
+use App\Models\WorkflowLog;
+use App\Services\AiWebsiteAgentService;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\View\View;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
+
+class AiStudioController extends Controller
+{
+    public function index(Request $request): View
+    {
+        $clients = ClientWebsite::orderBy('client_name')->get();
+        $history = AiGeneration::with('clientWebsite')->latest()->take(12)->get();
+
+        $selectedClient = null;
+        if ($request->filled('client_id')) {
+            $selectedClient = $clients->firstWhere('id', (int) $request->input('client_id'));
+        }
+
+        $activeGeneration = null;
+        if ($request->filled('generation_id')) {
+            $activeGeneration = AiGeneration::with('clientWebsite')->find((int) $request->input('generation_id'));
+        } elseif ($history->count()) {
+            $activeGeneration = $history->first();
+        }
+
+        $blueprints = AiWebsiteAgentService::PROMPT_BLUEPRINTS;
+        $sectionCatalog = AiWebsiteAgentService::SECTION_CATALOG;
+
+        $aiEngines = AiWebsiteAgentService::AI_ENGINES;
+        $providerStatus = app(AiWebsiteAgentService::class)->getProviderStatus();
+        $providerMode = $providerStatus['mode_label'];
+
+        return view('ai-studio.index', compact(
+            'clients',
+            'history',
+            'selectedClient',
+            'activeGeneration',
+            'blueprints',
+            'sectionCatalog',
+            'providerMode',
+            'providerStatus',
+            'aiEngines'
+        ));
+    }
+
+    public function generate(Request $request, AiWebsiteAgentService $agent): RedirectResponse
+    {
+        $validated = $request->validate([
+            'prompt' => ['required', 'string', 'min:8', 'max:2500'],
+            'brand_name' => ['nullable', 'string', 'max:160'],
+            'industry' => ['nullable', 'string', 'max:80'],
+            'layout_style' => ['required', 'in:executive,editorial,minimal,bold,corporate'],
+            'client_website_id' => ['nullable', 'exists:client_websites,id'],
+            'sections' => ['nullable', 'array'],
+            'sections.*' => ['string'],
+            'refinement_note' => ['nullable', 'string', 'max:600'],
+            'ai_engine' => ['nullable', 'in:dual_merge,claude,chatgpt'],
+            'apply_to_client' => ['nullable', 'boolean'],
+            'create_client_if_missing' => ['nullable', 'boolean'],
+        ]);
+
+        $client = ! empty($validated['client_website_id'])
+            ? ClientWebsite::find($validated['client_website_id'])
+            : null;
+
+        $brand = ($validated['brand_name'] ?? null) ?: ($client?->client_name);
+        $industry = ($validated['industry'] ?? null) ?: ($client?->industry);
+
+        $result = $agent->generate(
+            $validated['prompt'],
+            $brand,
+            $industry,
+            $validated['layout_style'],
+            $validated['sections'] ?? [],
+            $validated['refinement_note'] ?? null,
+            $validated['ai_engine'] ?? 'dual_merge'
+        );
+
+        if (! $client && $request->boolean('create_client_if_missing')) {
+            $client = ClientWebsite::create([
+                'client_name' => $result['brand_name'],
+                'website_name' => $result['brand_name'],
+                'slug' => ClientWebsite::generateUniqueSlug($result['brand_name']),
+                'industry' => $result['industry'],
+                'status' => 'live',
+                'tech_stack' => 'Drishti AI Website Maker',
+                'brand_tone' => ucfirst($result['layout_style']),
+                'notes' => 'Generated via Drishti AI Website Maker: ' . \Illuminate\Support\Str::limit($result['prompt'], 180),
+                'generated_html' => $result['generated_html'],
+                'last_ai_prompt' => $result['prompt'],
+                'launched_at' => now(),
+            ]);
+        }
+
+        $generation = AiGeneration::create([
+            'client_website_id' => $client?->id,
+            'brand_name' => $result['brand_name'],
+            'industry' => $result['industry'],
+            'layout_style' => $result['layout_style'],
+            'mode' => $result['mode'],
+            'prompt' => $result['prompt'],
+            'sections_json' => $result['sections'],
+            'agent_summary' => $result['agent_summary'],
+            'generated_html' => $result['generated_html'],
+        ]);
+
+        if ($client && $request->boolean('apply_to_client')) {
+            $client->update([
+                'generated_html' => $generation->generated_html,
+                'last_ai_prompt' => $generation->prompt,
+                'status' => $client->status === 'planning' ? 'in_progress' : $client->status,
+            ]);
+        }
+
+        if ($request->input('redirect_to') === 'dashboard') {
+            return redirect()
+                ->route('dashboard')
+                ->with('success', "AI Website Maker built “{$generation->brand_name}” and added it to your Websites Dashboard.");
+        }
+
+        $redirect = redirect()
+            ->route('ai-studio.index', array_filter([
+                'generation_id' => $generation->id,
+                'client_id' => $client?->id,
+            ]))
+            ->with('success', "Website “{$generation->brand_name}” created and added to your Dashboard.");
+
+        if (! empty($result['api_error'])) {
+            $redirect->with('error', 'Live API fallback used: ' . \Illuminate\Support\Str::limit($result['api_error'], 180));
+        }
+
+        return $redirect;
+    }
+
+    public function saveToClient(Request $request, AiGeneration $generation): RedirectResponse
+    {
+        $data = $request->validate([
+            'client_website_id' => ['nullable', 'exists:client_websites,id'],
+            'new_client_name' => ['nullable', 'string', 'max:140'],
+        ]);
+
+        if (! empty($data['client_website_id'])) {
+            $client = ClientWebsite::findOrFail($data['client_website_id']);
+        } else {
+            $name = trim((string) ($data['new_client_name'] ?? '')) ?: $generation->brand_name;
+            $client = ClientWebsite::create([
+                'client_name' => $name,
+                'website_name' => $name . ' — Official Website',
+                'slug' => ClientWebsite::generateUniqueSlug($name),
+                'industry' => $generation->industry,
+                'status' => 'review',
+                'tech_stack' => 'AI Studio HTML5',
+                'brand_tone' => ucfirst($generation->layout_style),
+                'notes' => 'Created automatically from AI Website Builder Agent.',
+            ]);
+        }
+
+        $client->update([
+            'generated_html' => $generation->generated_html,
+            'last_ai_prompt' => $generation->prompt,
+        ]);
+
+        $generation->update(['client_website_id' => $client->id]);
+
+        return redirect()
+            ->route('clients.show', $client)
+            ->with('success', "AI-built website attached to “{$client->website_name}” and ready to preview.");
+    }
+
+    public function publishToContent(AiGeneration $generation): RedirectResponse
+    {
+        $category = Category::where('slug', 'landing-hero')->first() ?? Category::first();
+
+        $content = Content::create([
+            'category_id' => $category->id,
+            'client_website_id' => $generation->client_website_id,
+            'author_id' => Auth::id(),
+            'title' => $generation->brand_name . ' — AI Website Blueprint',
+            'slug' => Content::generateUniqueSlug($generation->brand_name . '-ai-blueprint'),
+            'subtitle' => $generation->industry . ' · Built via AI Website Agent',
+            'content_type' => 'page',
+            'status' => Content::STATUS_DRAFT,
+            'excerpt' => $generation->agent_summary,
+            'body' => "AI Prompt Used:\n{$generation->prompt}\n\nSummary:\n{$generation->agent_summary}\n\nSections Included:\n" . implode(', ', array_map('ucfirst', $generation->sections_json ?? [])),
+            'gradient_preset' => 'indigo-aurora',
+            'tags' => 'ai-builder, client-site, ' . strtolower(str_replace(' ', '-', $generation->industry)),
+        ]);
+
+        WorkflowLog::create([
+            'content_id' => $content->id,
+            'user_id' => Auth::id(),
+            'from_status' => null,
+            'to_status' => Content::STATUS_DRAFT,
+            'action' => 'created',
+            'note' => 'Saved from Master AI Website Builder Studio.',
+        ]);
+
+        return redirect()
+            ->route('contents.show', $content)
+            ->with('success', 'Saved AI website brief into Website Content records.');
+    }
+
+    public function preview(AiGeneration $generation): \Illuminate\Http\Response
+    {
+        return response($generation->generated_html, 200, [
+            'Content-Type' => 'text/html; charset=UTF-8',
+        ]);
+    }
+
+    public function download(AiGeneration $generation): BinaryFileResponse
+    {
+        $slug = \Illuminate\Support\Str::slug($generation->brand_name) ?: 'drishti-ai-website';
+        $tmpZip = tempnam(sys_get_temp_dir(), 'drishti_ai_') . '.zip';
+        $zip = new \ZipArchive();
+        if ($zip->open($tmpZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
+            abort(500, 'Unable to create ZIP archive.');
+        }
+
+        $zip->addFromString('index.html', $generation->generated_html);
+        $zip->addFromString('ai-blueprint.json', json_encode([
+            'brand_name' => $generation->brand_name,
+            'industry' => $generation->industry,
+            'layout_style' => $generation->layout_style,
+            'ai_mode' => $generation->mode,
+            'sections' => $generation->sections_json,
+            'prompt' => $generation->prompt,
+            'summary' => $generation->agent_summary,
+            'exported_by' => 'Drishti Dual-AI Web Studio',
+            'exported_at' => now()->toIso8601String(),
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        $zip->close();
+
+        return response()->download($tmpZip, "{$slug}-drishti.zip", [
+            'Content-Type' => 'application/zip',
+        ])->deleteFileAfterSend(true);
+    }
+
+    public function destroy(AiGeneration $generation): RedirectResponse
+    {
+        $generation->delete();
+
+        return redirect()
+            ->route('ai-studio.index')
+            ->with('success', 'AI generation removed from history.');
+    }
+
+    public function saveApiKeys(Request $request): RedirectResponse
+    {
+        $data = $request->validate([
+            'anthropic_api_key' => ['nullable', 'string', 'max:300'],
+            'openai_api_key' => ['nullable', 'string', 'max:300'],
+        ]);
+
+        $envPath = base_path('.env');
+        if (file_exists($envPath)) {
+            $env = file_get_contents($envPath);
+            $updates = [
+                'ANTHROPIC_API_KEY' => trim((string) ($data['anthropic_api_key'] ?? '')),
+                'OPENAI_API_KEY' => trim((string) ($data['openai_api_key'] ?? '')),
+            ];
+            foreach ($updates as $key => $val) {
+                if ($val === '') {
+                    continue;
+                }
+                if (preg_match("/^{$key}=.*/m", $env)) {
+                    $env = preg_replace("/^{$key}=.*/m", "{$key}={$val}", $env);
+                } else {
+                    $env .= "\n{$key}={$val}";
+                }
+            }
+            file_put_contents($envPath, $env);
+            \Illuminate\Support\Facades\Artisan::call('config:clear');
+        }
+
+        return redirect()
+            ->route('ai-studio.index')
+            ->with('success', 'AI API keys updated in .env.');
+    }
+}
